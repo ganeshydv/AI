@@ -165,28 +165,136 @@ Qdrant point ids must be an unsigned integer or a UUID. Generate a deterministic
 
 Dense vectors capture meaning ("car" is near "automobile"). Sparse vectors capture exact terms: names, IDs, numbers, error codes.
 
-At index time:
+| | Dense (bi-encoder) | Sparse (BM25) |
+| --- | --- | --- |
+| Vector size | 384 to 3072, every value non-zero | One slot per vocabulary word, almost all 0 |
+| What a number means | A learned feature with no name | The weight of one specific word |
+| Matches | Meaning and paraphrases | Exact words (`404`, `ERR_CONN_RESET`, names) |
+| Needs a trained model | Yes | No, only counting |
 
-1. Tokenize the chunk text (lowercase, optional stemming and stop-word removal).
-2. Map each unique word to an integer id. The vector has one dimension per vocabulary word and is mostly zeros, hence "sparse".
-3. Compute a weight per word with BM25:
+#### The three parts of the BM25 score
 
 $$
 \text{score}(q,d)=\sum_{t\in q}\text{IDF}(t)\cdot\frac{tf(t,d)\,(k_1+1)}{tf(t,d)+k_1\left(1-b+b\frac{|d|}{\text{avgdl}}\right)}
 $$
 
-- $tf$: how often the term appears in the chunk.
-- $\text{IDF}$: rarity of the term across all chunks. Rare terms weigh more.
-- $|d|/\text{avgdl}$: length normalization, so long chunks are not favoured.
+- **IDF (rarity):** rare terms weigh more, very common words (`the`, `is`) weigh close to 0. $N$ is the number of chunks and $n_t$ is how many contain term $t$:
+
+$$
+\text{IDF}(t)=\ln\!\left(1+\frac{N-n_t+0.5}{n_t+0.5}\right)
+$$
+
+- **TF (term frequency):** a term that appears more often in a chunk counts more, but with diminishing returns. $k_1$ controls how fast it saturates.
+- **Length normalization:** $|d|/\text{avgdl}$ compares the chunk length with the average, so a match in a short chunk counts more than the same match in a long one. $b$ controls how strongly.
 - Typical constants: $k_1\approx1.2$, $b\approx0.75$.
 
-4. Store only the non-zero entries as `{indices, values}`.
+#### The inverted index (how it is stored)
 
-At query time:
+At index time each chunk is tokenized and normalized (lowercase, optional stemming and stop-word removal). Then a map is built from each term to its **postings list**: the chunks that contain it and how often.
 
-- The query is tokenized the same way. Only which terms are present matters.
-- Qdrant takes the dot product between the query's sparse vector and the stored ones. With `modifier: idf` on the sparse vector, Qdrant maintains IDF on the server as data changes. FastEmbed's `Qdrant/bm25` model produces the vectors.
-- Alternative: learned sparse (SPLADE, BGE-M3 sparse). A neural model produces the weights and expands terms ("car" also activates "vehicle"). More accurate, but heavier.
+```text
+D1: "error 404 not found on server"   (6 tokens)
+D2: "the server is running fine"      (5 tokens)
+D3: "page not found error"            (4 tokens)
+
+term     -> postings (chunk, tf)
+error    -> [(D1,1), (D3,1)]
+404      -> [(D1,1)]
+not      -> [(D1,1), (D3,1)]
+found    -> [(D1,1), (D3,1)]
+server   -> [(D1,1), (D2,1)]
+the      -> [(D2,1)]
+...
+
+stats: N = 3, n_t = length of each postings list, |d| per chunk, avgdl = 15 / 3 = 5
+```
+
+- The index is built once and updated as chunks are added or deleted.
+- **Positions** (`term -> [(doc, [pos1, pos2])]`) are not needed for BM25 scoring. Search engines store them only for phrase queries such as `"not found"`, where the words must be adjacent.
+
+#### Query walkthrough: `error 404`
+
+1. Tokenize the query the same way: `error`, `404`.
+2. Read the two postings lists. Only D1 and D3 appear, so D2 is never scored. There is no scan over all chunks.
+3. IDF from the stats: $\text{IDF}(\text{error})=\ln(1+1.5/2.5)=0.47$ (in 2 of 3 chunks), $\text{IDF}(404)=\ln(1+2.5/1.5)=0.98$ (in 1 chunk).
+4. TF part with $tf=1$: D1 (6 tokens, longer than average) gives $0.92$; D3 (4 tokens, shorter) gives $1.09$.
+5. Sum per chunk and sort:
+
+| Chunk | Matching terms | Score |
+| --- | --- | --- |
+| D1 | `error`, `404` | 0.92 × (0.47 + 0.98) = 1.34 |
+| D3 | `error` | 1.09 × 0.47 = 0.51 |
+| D2 | none | 0 |
+
+D1 wins because it contains the rare term `404`. A dense model may rank a "page missing" chunk higher, because it does not treat `404` as an exact token.
+
+#### How a vector DB stores it
+
+BM25 can be written as a dot product between two sparse vectors, so a vector DB can store it next to the dense vector.
+
+1. Each token is mapped to an integer id, which becomes the dimension. FastEmbed hashes the token, so no shared vocabulary file is needed.
+2. Only the non-zero entries are stored, as `{indices, values}`:
+
+```text
+chunk D1: { indices: [id(error), id(404), id(server), ...], values: [0.92, 0.92, 0.92, ...] }
+query:    { indices: [id(error), id(404)],                 values: [1.0, 1.0] }
+```
+
+3. With `modifier: idf`, the stored chunk values hold only the TF and length part. Qdrant keeps the IDF statistics on the server, updates them as data changes, and multiplies each matched dimension by its IDF at search time. The result is the BM25 score.
+4. Internally Qdrant keeps an **inverted index per sparse vector**: dimension id to the list of (point id, value). This is the same structure as the postings lists above, so search reads only the lists of the query's terms.
+
+FastEmbed computes the length normalization with a configurable `avg_len` setting, not the real average of your corpus. Check it if your chunks are much shorter or longer than its default.
+
+#### Sparse vector vs inverted index: same data, two views
+
+Picture one table: a row per chunk, a column per term, and each cell holds that term's weight in that chunk. Most cells are 0, which is why it is called sparse.
+
+```text
+              error   404    not   found   server   the  ...
+D1            0.92    0.92   0.92  0.92    0.92     0
+D2            0       0      0     0       1.0      1.0
+D3            1.09    0      1.09  1.09    0        0
+```
+
+- **Row view = sparse vector (what you send).** One row with only its non-zero cells. `indices` are the column numbers (which terms the chunk has), `values` are the weights in those cells.
+- **Column view = inverted index (what the DB builds).** One column with only its non-zero cells. It is the postings list for that term.
+
+```text
+row (sent by you):     D1 -> { indices: [id(error), id(404), id(not), id(found), id(server)],
+                               values:  [0.92,      0.92,    0.92,    0.92,      0.92] }
+
+columns (built by DB): id(error)  -> [(D1, 0.92), (D3, 1.09)]
+                       id(404)    -> [(D1, 0.92)]
+                       id(server) -> [(D1, 0.92), (D2, 1.0)]
+```
+
+On upsert, Qdrant walks the point's `indices` and appends the point to each of those terms' lists:
+
+```text
+upsert D1 { indices: [id(error), id(404)], values: [0.92, 0.92] }
+   -> postings[id(error)].append((D1, 0.92))
+   -> postings[id(404)].append((D1, 0.92))
+```
+
+| Postings notation (above) | Sparse vector | Inverted index in the DB |
+| --- | --- | --- |
+| token | an entry in `indices` (term id) | the key of a postings list |
+| doc | the point being upserted | an entry in the list |
+| tf | the matching entry in `values` (tf after length normalization) | the number stored next to the point |
+
+**Why two views:** ingestion processes one chunk or page at a time, so it can only produce rows. It does not know which other chunks contain a term. The vector DB holds every chunk of every document, so it can turn the rows into columns. Rows are convenient for writing, and columns are fast for searching.
+
+**End to end:**
+
+1. **Ingestion:** split the document into chunks. Tokenize each chunk, count each term's frequency, apply length normalization, and map each term to an id. The result is one row per chunk: `{indices, values}`.
+2. **Store:** upsert the row with the chunk's payload. The DB adds the point to the postings list of every term in `indices`, and with `modifier: idf` updates the IDF statistics.
+3. **Query:** tokenize the query the same way, to get its term ids. The DB reads only those terms' postings lists, so chunks without any query term are never touched.
+4. **Score:** for each chunk found in those lists, sum `query value x chunk value x IDF(term)` over the matched terms. This is the dot product of the query row and the chunk row, computed by walking columns instead of scanning every row.
+5. **Top-K:** sort by score and return the K highest chunks with their payload.
+
+#### Learned sparse (SPLADE, BGE-M3 sparse)
+
+A neural model produces the weights instead of counting. It can also add related terms that are not in the text ("car" also activates "vehicle"). It is more accurate than BM25 for paraphrases, but heavier, and it is stored and searched the same way.
 
 ## 4. Query pipeline (online, per user question)
 
@@ -264,6 +372,42 @@ $$
 | C | 2 | not found | 1/62 = 0.0161 |
 
 B wins because both retrievers rank it well.
+
+- The inputs are the two ranked lists from step 5. The original scores are ignored.
+- A chunk found by only one retriever gets only one term, so it ranks below chunks found by both.
+- $k=60$ shrinks the gap between neighbouring ranks (1/61 vs 1/62), so one list cannot dominate because of its top result.
+- No score calibration or tuning is needed, which is why RRF is the common default. Weighted fusion is possible but needs evaluation data to pick the weights.
+
+### Cross-encoder (reranker)
+
+A **bi-encoder** (the dense embedding model) encodes the query and each chunk separately. Chunk vectors are computed at index time, and search is a fast vector comparison. The query and the chunk never see each other.
+
+A **cross-encoder** puts the query and one chunk into the same Transformer input and returns a single relevance score, not a vector:
+
+```text
+Bi-encoder:     query -> vec_q      chunk -> vec_c      score = vec_q . vec_c
+Cross-encoder:  [CLS] query [SEP] chunk [SEP] -> Transformer -> one relevance score
+```
+
+| | Bi-encoder | Cross-encoder |
+| --- | --- | --- |
+| Attention between query and chunk | No | Yes, every query token attends to every chunk token |
+| Precompute chunks | Yes, stored in the vector DB | No, each (query, chunk) pair needs its own forward pass |
+| Cost per query | One query embedding plus an index search | One model call per candidate |
+| Accuracy | Good recall | Better at negations, which entity is meant, exact intent |
+| Use | First-stage retrieval | Reranking a small candidate set |
+
+Why it is used only for reranking: scoring a million chunks would need a million forward passes per query. So retrieval works in two stages:
+
+```text
+query -> dense + BM25 -> RRF -> top 20-50 -> cross-encoder -> top 5 -> LLM
+         (cheap, high recall)                (expensive, high precision)
+```
+
+- The first stage only has to get the right chunk somewhere into the candidates. The cross-encoder orders them so the best chunks reach the LLM.
+- Rerankers have an input limit (often 512 tokens for query plus chunk), so very long chunks are truncated.
+- The score is a relevance value for ranking one query's candidates. Do not compare it across different queries without calibration.
+- Evaluate each stage separately: hit rate at 50 after fusion (did retrieval find it), then hit rate at 5 after reranking (did reranking put it on top).
 
 ## 5. API walkthrough (Qdrant REST, in flow order)
 
